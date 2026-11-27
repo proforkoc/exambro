@@ -38,7 +38,12 @@ export function buildApiHeaders(
 
   if (apiBaseUrl && supabaseAnonKey) {
     headers.apikey = supabaseAnonKey;
-    headers.Authorization = `Bearer ${supabaseAnonKey}`;
+    const isJwtAnonKey = supabaseAnonKey.split('.').length === 3;
+    if (isJwtAnonKey) {
+      headers.Authorization = `Bearer ${supabaseAnonKey}`;
+    } else if (appToken) {
+      headers.Authorization = `Bearer ${appToken}`;
+    }
     if (appToken) {
       headers['X-ExamFlow-Token'] = appToken;
     }
