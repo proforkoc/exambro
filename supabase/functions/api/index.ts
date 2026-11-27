@@ -60,7 +60,8 @@ interface PackageEventPayload {
 }
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') || '';
-const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+const SUPABASE_SERVICE_ROLE_KEY =
+  Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || Deno.env.get('SUPABASE_SECRET_KEY') || '';
 
 function getAdminClient(): SupabaseClient {
   if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
@@ -621,7 +622,11 @@ Deno.serve(async (req: Request) => {
     if (method === 'GET' && path === '/health') {
       const { error } = await supabase.from('teachers').select('id').limit(1);
       if (error) {
-        return jsonResponse(req, { status: 'error', service: 'ExamFlow Pro' }, 503);
+        return jsonResponse(
+          req,
+          { status: 'error', service: 'ExamFlow Pro', detail: error.message, code: error.code },
+          503
+        );
       }
       return jsonResponse(req, {
         status: 'ok',
@@ -638,11 +643,19 @@ Deno.serve(async (req: Request) => {
         return jsonResponse(req, { error: 'Email dan kata sandi wajib diisi.' }, 400);
       }
 
-      const { data: teacher } = await supabase
+      const { data: teacher, error: teacherErr } = await supabase
         .from('teachers')
         .select('id, name, email, password_hash, role')
         .eq('email', email.trim().toLowerCase())
         .maybeSingle();
+
+      if (teacherErr) {
+        return jsonResponse(
+          req,
+          { error: `Kesalahan koneksi database: ${teacherErr.message}` },
+          500
+        );
+      }
 
       if (!teacher || !verifySecret(password, teacher.password_hash)) {
         return jsonResponse(req, { error: 'Email atau kata sandi tidak sesuai.' }, 401);
