@@ -55,8 +55,8 @@ jobs:
           SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
         run: |
           if [ -n "$SUPABASE_DB_PASSWORD" ]; then
-            supabase link --project-ref "$SUPABASE_PROJECT_REF" --password "$SUPABASE_DB_PASSWORD"
-            supabase db push
+            supabase link --project-ref "$SUPABASE_PROJECT_REF"
+            supabase db push --remote
           else
             echo "::notice::SUPABASE_DB_PASSWORD belum diisi, langkah 'supabase db push' dilewati. Pastikan Anda sudah menjalankan supabase/migrations/001_initial_schema.sql di SQL Editor Supabase (atau tambahkan SUPABASE_DB_PASSWORD di GitHub Secrets)."
           fi
