@@ -174,6 +174,21 @@ function escapeCsvField(value: string | number | null | undefined): string {
   return str;
 }
 
+function normalizeStudentPortalBaseUrl(rawBaseUrl?: string): string | null {
+  if (!rawBaseUrl || typeof rawBaseUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawBaseUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    parsed.hash = '';
+    parsed.search = '';
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 export function createApiRouter(): express.Router {
   const router = express.Router();
 
@@ -530,7 +545,7 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    // Encrypted & signed payload strictly EXCLUDES the secret entry token!
+    // Encrypted & signed payload still generated for Exambro APK compatibility
     const encryptedPayload = encryptQrPayload({
       packageId: pkg.id,
       classId: pkg.class_id,
@@ -538,8 +553,16 @@ export function createApiRouter(): express.Router {
       title: pkg.title,
     });
 
+    const requestedBase = typeof req.query.baseUrl === 'string' ? req.query.baseUrl : undefined;
+    const originHeader = typeof req.headers.origin === 'string' ? `${req.headers.origin}/` : undefined;
+    const portalBaseUrl =
+      normalizeStudentPortalBaseUrl(requestedBase) ||
+      normalizeStudentPortalBaseUrl(originHeader) ||
+      'https://proforkoc.github.io/exambro/';
+
+    const studentExamUrl = `${portalBaseUrl}#/exam?token=${encodeURIComponent(pkg.current_token)}`;
     const exambroDeepLink = `examflow://join?payload=${encodeURIComponent(encryptedPayload)}`;
-    const qrDataUrl = await QRCode.toDataURL(exambroDeepLink, {
+    const qrDataUrl = await QRCode.toDataURL(studentExamUrl, {
       width: 320,
       margin: 2,
       color: {
@@ -554,6 +577,8 @@ export function createApiRouter(): express.Router {
       className: pkg.class_name,
       subjectName: pkg.subject_name,
       isActive: pkg.is_active === 1,
+      currentToken: pkg.current_token,
+      studentExamUrl,
       encryptedPayload,
       exambroDeepLink,
       qrDataUrl,
@@ -1562,6 +1587,63 @@ export function createApiRouter(): express.Router {
     });
   });
 
+  router.post('/exambro/resolve-token', requireExambroClient, (req: Request, res: Response) => {
+    const { tokenUjian } = req.body as { tokenUjian?: string };
+    const cleanedToken = tokenUjian?.trim().toUpperCase() || '';
+    if (!cleanedToken) {
+      res.status(400).json({ error: 'Token Ujian wajib diisi.' });
+      return;
+    }
+
+    const pkg = db
+      .prepare(`
+        SELECT ep.id, ep.title, ep.duration_minutes, ep.is_active, ep.max_violations,
+               s.name AS subject_name, c.name AS class_name,
+               (SELECT COUNT(*) FROM questions q WHERE q.package_id = ep.id) AS question_count
+        FROM exam_packages ep
+        JOIN subjects s ON s.id = ep.subject_id
+        JOIN classes c ON c.id = ep.class_id
+        WHERE UPPER(ep.current_token) = ?
+        ORDER BY ep.is_active DESC, ep.id DESC
+        LIMIT 1
+      `)
+      .get(cleanedToken) as
+      | {
+          id: number;
+          title: string;
+          duration_minutes: number;
+          is_active: number;
+          max_violations: number;
+          subject_name: string;
+          class_name: string;
+          question_count: number;
+        }
+      | undefined;
+
+    if (!pkg) {
+      res.status(404).json({ error: 'Token Ujian tidak ditemukan atau sudah dirotasi oleh guru.' });
+      return;
+    }
+
+    if (pkg.is_active !== 1) {
+      res.status(403).json({ error: 'Paket ujian untuk token ini sedang dinonaktifkan oleh guru/pengawas.' });
+      return;
+    }
+
+    res.json({
+      package: {
+        id: pkg.id,
+        title: pkg.title,
+        subjectName: pkg.subject_name,
+        className: pkg.class_name,
+        durationMinutes: pkg.duration_minutes,
+        isActive: pkg.is_active === 1,
+        maxViolations: pkg.max_violations,
+        questionCount: pkg.question_count,
+      },
+    });
+  });
+
   router.post('/exambro/verify', requireExambroClient, (req: Request, res: Response) => {
     const {
       qrPayload,
@@ -1600,23 +1682,41 @@ export function createApiRouter(): express.Router {
       resolvedPackageId = decoded.packageId;
     }
 
-    if (!resolvedPackageId || !tokenUjian?.trim() || !nis?.trim() || !pinSemester?.trim()) {
-      res.status(400).json({ error: 'Paket ujian, Token Ujian, NIS, dan PIN Semester wajib diisi.' });
+    const normalizedToken = tokenUjian?.trim().toUpperCase() || '';
+
+    if (!normalizedToken || !nis?.trim() || !pinSemester?.trim()) {
+      res.status(400).json({ error: 'Token Ujian, NIS, dan PIN Semester wajib diisi.' });
       return;
     }
 
-    const pkg = db
-      .prepare(`
-        SELECT ep.*, s.name AS subject_name, c.name AS class_name
-        FROM exam_packages ep
-        JOIN subjects s ON s.id = ep.subject_id
-        JOIN classes c ON c.id = ep.class_id
-        WHERE ep.id = ?
-      `)
-      .get(resolvedPackageId) as PackageRow | undefined;
+    const pkg = resolvedPackageId
+      ? (db
+          .prepare(`
+            SELECT ep.*, s.name AS subject_name, c.name AS class_name
+            FROM exam_packages ep
+            JOIN subjects s ON s.id = ep.subject_id
+            JOIN classes c ON c.id = ep.class_id
+            WHERE ep.id = ?
+          `)
+          .get(resolvedPackageId) as PackageRow | undefined)
+      : (db
+          .prepare(`
+            SELECT ep.*, s.name AS subject_name, c.name AS class_name
+            FROM exam_packages ep
+            JOIN subjects s ON s.id = ep.subject_id
+            JOIN classes c ON c.id = ep.class_id
+            WHERE UPPER(ep.current_token) = ?
+            ORDER BY ep.is_active DESC, ep.id DESC
+            LIMIT 1
+          `)
+          .get(normalizedToken) as PackageRow | undefined);
 
     if (!pkg) {
-      res.status(404).json({ error: 'Paket ujian tidak ditemukan.' });
+      res.status(resolvedPackageId ? 404 : 401).json({
+        error: resolvedPackageId
+          ? 'Paket ujian tidak ditemukan.'
+          : 'Token Ujian tidak valid atau sudah dirotasi oleh guru. Periksa token terbaru.',
+      });
       return;
     }
 
@@ -1626,7 +1726,7 @@ export function createApiRouter(): express.Router {
     }
 
     // Validate active rotated exam token
-    if (!constantTimeEqualText(tokenUjian.trim().toUpperCase(), pkg.current_token.toUpperCase())) {
+    if (!constantTimeEqualText(normalizedToken, pkg.current_token.toUpperCase())) {
       res.status(401).json({ error: 'Token Ujian salah atau sudah dirotasi oleh guru. Periksa token terbaru.' });
       return;
     }

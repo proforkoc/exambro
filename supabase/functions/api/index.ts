@@ -281,6 +281,21 @@ function escapeCsvField(value: string | number | null | undefined): string {
   return str;
 }
 
+function normalizeStudentPortalBaseUrl(rawBaseUrl?: string | null): string | null {
+  if (!rawBaseUrl || typeof rawBaseUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawBaseUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    parsed.hash = '';
+    parsed.search = '';
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 function splitDelimitedLine(line: string): string[] {
   let delimiter = ',';
   if (line.includes('\t')) {
@@ -1138,8 +1153,16 @@ Deno.serve(async (req: Request) => {
         masterKey
       );
 
+      const requestedBase = url.searchParams.get('baseUrl');
+      const originHeader = req.headers.get('origin') ? `${req.headers.get('origin')}/` : null;
+      const portalBaseUrl =
+        normalizeStudentPortalBaseUrl(requestedBase) ||
+        normalizeStudentPortalBaseUrl(originHeader) ||
+        'https://proforkoc.github.io/exambro/';
+
+      const studentExamUrl = `${portalBaseUrl}#/exam?token=${encodeURIComponent(pkg.current_token)}`;
       const exambroDeepLink = `examflow://join?payload=${encodeURIComponent(encryptedPayload)}`;
-      const qrDataUrl = await generateQrDataUrl(exambroDeepLink);
+      const qrDataUrl = await generateQrDataUrl(studentExamUrl);
 
       return jsonResponse(req, {
         packageId: pkg.id,
@@ -1147,6 +1170,8 @@ Deno.serve(async (req: Request) => {
         className: cls?.name || '',
         subjectName: subj?.name || '',
         isActive: pkg.is_active === 1,
+        currentToken: pkg.current_token,
+        studentExamUrl,
         encryptedPayload,
         exambroDeepLink,
         qrDataUrl,
@@ -2216,6 +2241,63 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    if (method === 'POST' && path === '/exambro/resolve-token') {
+      const clientErr = checkExambroClient(req);
+      if (clientErr) return clientErr;
+
+      const { tokenUjian } = await readJsonBody<{ tokenUjian?: string }>(req);
+      const normalizedToken = tokenUjian?.trim().toUpperCase() || '';
+      if (!normalizedToken) {
+        return jsonResponse(req, { error: 'Token Ujian wajib diisi.' }, 400);
+      }
+
+      const { data: pkg } = await supabase
+        .from('exam_packages')
+        .select('id, title, duration_minutes, is_active, max_violations, subjects(name), classes(name)')
+        .eq('current_token', normalizedToken)
+        .order('is_active', { ascending: false })
+        .order('id', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (!pkg) {
+        return jsonResponse(
+          req,
+          { error: 'Token Ujian tidak ditemukan atau sudah dirotasi oleh guru.' },
+          404
+        );
+      }
+
+      if (pkg.is_active !== 1) {
+        return jsonResponse(
+          req,
+          { error: 'Paket ujian untuk token ini sedang dinonaktifkan oleh guru/pengawas.' },
+          403
+        );
+      }
+
+      const { count: qCount } = await supabase
+        .from('questions')
+        .select('id', { count: 'exact', head: true })
+        .eq('package_id', pkg.id);
+
+      const subj = pkg.subjects as unknown as { name: string } | null;
+      const cls = pkg.classes as unknown as { name: string } | null;
+
+      return jsonResponse(req, {
+        package: {
+          id: pkg.id,
+          title: pkg.title,
+          subjectName: subj?.name || '',
+          className: cls?.name || '',
+          durationMinutes: pkg.duration_minutes,
+          isActive: pkg.is_active === 1,
+          maxViolations: pkg.max_violations,
+          questionCount: qCount || 0,
+        },
+      });
+    }
+
     if (method === 'POST' && path === '/exambro/verify') {
       const clientErr = checkExambroClient(req);
       if (clientErr) return clientErr;
@@ -2257,22 +2339,36 @@ Deno.serve(async (req: Request) => {
         resolvedPackageId = decoded.packageId;
       }
 
-      if (!resolvedPackageId || !tokenUjian?.trim() || !nis?.trim() || !pinSemester?.trim()) {
+      const normalizedToken = tokenUjian?.trim().toUpperCase() || '';
+
+      if (!normalizedToken || !nis?.trim() || !pinSemester?.trim()) {
         return jsonResponse(
           req,
-          { error: 'Paket ujian, Token Ujian, NIS, dan PIN Semester wajib diisi.' },
+          { error: 'Token Ujian, NIS, dan PIN Semester wajib diisi.' },
           400
         );
       }
 
-      const { data: pkg } = await supabase
-        .from('exam_packages')
-        .select('*, subjects(name), classes(name)')
-        .eq('id', resolvedPackageId)
-        .maybeSingle();
+      const pkgQuery = supabase.from('exam_packages').select('*, subjects(name), classes(name)');
+      const { data: pkg } = resolvedPackageId
+        ? await pkgQuery.eq('id', resolvedPackageId).maybeSingle()
+        : await pkgQuery
+            .eq('current_token', normalizedToken)
+            .order('is_active', { ascending: false })
+            .order('id', { ascending: false })
+            .limit(1)
+            .maybeSingle();
 
       if (!pkg) {
-        return jsonResponse(req, { error: 'Paket ujian tidak ditemukan.' }, 404);
+        return jsonResponse(
+          req,
+          {
+            error: resolvedPackageId
+              ? 'Paket ujian tidak ditemukan.'
+              : 'Token Ujian tidak valid atau sudah dirotasi oleh guru. Periksa token terbaru.',
+          },
+          resolvedPackageId ? 404 : 401
+        );
       }
 
       if (pkg.is_active !== 1) {
@@ -2283,7 +2379,7 @@ Deno.serve(async (req: Request) => {
         );
       }
 
-      if (!constantTimeEqualText(tokenUjian.trim().toUpperCase(), pkg.current_token.toUpperCase())) {
+      if (!constantTimeEqualText(normalizedToken, pkg.current_token.toUpperCase())) {
         return jsonResponse(
           req,
           { error: 'Token Ujian salah atau sudah dirotasi oleh guru. Periksa token terbaru.' },

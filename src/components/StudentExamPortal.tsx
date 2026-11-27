@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ShieldCheck,
   QrCode,
@@ -10,12 +10,20 @@ import {
   AlertTriangle,
   Smartphone,
   Save,
+  KeyRound,
+  Loader2,
 } from 'lucide-react';
 import { exambroApi } from '../api';
 import { subscribeStudentUnlock } from '../realtimeClient';
-import type { PublicActivePackage, StudentExamSessionData } from '../types';
+import type {
+  PublicActivePackage,
+  ResolvedExamPackage,
+  StudentExamRouteParams,
+  StudentExamSessionData,
+} from '../types';
 
 interface StudentExamPortalProps {
+  routeParams: StudentExamRouteParams;
   onBackToTeacher: () => void;
 }
 
@@ -30,25 +38,26 @@ function formatTimer(seconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
-export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTeacher }) => {
+export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({
+  routeParams,
+  onBackToTeacher,
+}) => {
+  const isDirectStudentMode = routeParams.hasExplicitParams;
+
   // Entry / QR Verification state
   const [activePackages, setActivePackages] = useState<PublicActivePackage[]>([]);
   const [qrPayloadInput, setQrPayloadInput] = useState('');
-  const [decodedPackage, setDecodedPackage] = useState<{
-    id: number;
-    title: string;
-    subjectName: string;
-    className: string;
-    durationMinutes: number;
-    isActive: boolean;
-    maxViolations: number;
-    questionCount: number;
-  } | null>(null);
+  const [decodedPackage, setDecodedPackage] = useState<ResolvedExamPackage | null>(null);
+  const [resolvingToken, setResolvingToken] = useState(false);
 
-  const [tokenUjian, setTokenUjian] = useState('');
-  const [nis, setNis] = useState('20260801');
-  const [pinSemester, setPinSemester] = useState('123456');
-  const [deviceId, setDeviceId] = useState('ANDROID-EXAMBRO-SIM-01');
+  const [tokenUjian, setTokenUjian] = useState(routeParams.token || '');
+  const [nis, setNis] = useState(routeParams.nis ?? (isDirectStudentMode ? '' : '20260801'));
+  const [pinSemester, setPinSemester] = useState(
+    routeParams.pin ?? (isDirectStudentMode ? '' : '123456')
+  );
+  const [deviceId, setDeviceId] = useState(() =>
+    isDirectStudentMode ? 'WEB-STUDENT-DIRECT' : 'ANDROID-EXAMBRO-SIM-01'
+  );
   const [entryError, setEntryError] = useState<string | null>(null);
   const [verifying, setVerifying] = useState(false);
 
@@ -62,10 +71,115 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTe
   const [lastSavedText, setLastSavedText] = useState<string | null>(null);
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [autoTabGuard, setAutoTabGuard] = useState(false);
+  const [autoTabGuard, setAutoTabGuard] = useState(isDirectStudentMode);
   const [examAlert, setExamAlert] = useState<string | null>(null);
 
+  const autoVerifyAttemptRef = useRef<string | null>(null);
+
+  async function loadExamSession(tok: string) {
+    const data = await exambroApi.getExamSession(tok);
+    setExamData(data);
+    setAnswers(data.answers || {});
+    setRemainingSeconds(data.remainingSeconds);
+  }
+
+  // Sync URL hash params (#/exam?token=...&nis=...&pin=...) when opening or changing hash
   useEffect(() => {
+    const nextToken = routeParams.token || '';
+    const nextNis = routeParams.nis ?? (routeParams.hasExplicitParams ? '' : '20260801');
+    const nextPin = routeParams.pin ?? (routeParams.hasExplicitParams ? '' : '123456');
+
+    setTokenUjian(nextToken);
+    setNis(nextNis);
+    setPinSemester(nextPin);
+    setEntryError(null);
+    setDecodedPackage(null);
+    setQrPayloadInput('');
+    setAutoTabGuard(routeParams.hasExplicitParams);
+    setDeviceId(routeParams.hasExplicitParams ? 'WEB-STUDENT-DIRECT' : 'ANDROID-EXAMBRO-SIM-01');
+
+    if (routeParams.hasExplicitParams) {
+      // Reset active session if navigating to a fresh exam link
+      setSessionToken(null);
+      setExamData(null);
+    }
+
+    let cancelled = false;
+
+    async function initRoute() {
+      if (nextToken) {
+        setResolvingToken(true);
+        try {
+          const resolved = await exambroApi.resolveToken(nextToken);
+          if (!cancelled) {
+            setDecodedPackage(resolved.package);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setDecodedPackage(null);
+            setEntryError(
+              err instanceof Error
+                ? err.message
+                : 'Token ujian tidak valid atau paket ujian tidak aktif.'
+            );
+          }
+        } finally {
+          if (!cancelled) {
+            setResolvingToken(false);
+          }
+        }
+      }
+
+      // If token, nis, AND pin are all supplied in URL, verify immediately and open exam sheet
+      if (nextToken && routeParams.nis && routeParams.pin) {
+        const attemptKey = `${nextToken}|${routeParams.nis}|${routeParams.pin}`;
+        if (autoVerifyAttemptRef.current === attemptKey) return;
+        autoVerifyAttemptRef.current = attemptKey;
+
+        setVerifying(true);
+        try {
+          const res = await exambroApi.verifyEntry({
+            tokenUjian: nextToken,
+            nis: routeParams.nis,
+            pinSemester: routeParams.pin,
+            deviceId: 'WEB-STUDENT-DIRECT',
+            sessionInfo: 'ExamFlow Web Student Direct',
+          });
+          if (cancelled) return;
+          setSessionToken(res.sessionToken);
+          await loadExamSession(res.sessionToken);
+          setCurrentIdx(0);
+          setEntryError(null);
+          // Scrub PIN from visible URL hash after successful direct login
+          window.history.replaceState(
+            null,
+            '',
+            `#/exam?token=${encodeURIComponent(nextToken)}`
+          );
+        } catch (err) {
+          if (!cancelled) {
+            setEntryError(
+              err instanceof Error ? err.message : 'Verifikasi masuk ujian gagal.'
+            );
+          }
+        } finally {
+          if (!cancelled) {
+            setVerifying(false);
+          }
+        }
+      }
+    }
+
+    initRoute();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [routeParams.token, routeParams.nis, routeParams.pin, routeParams.hasExplicitParams]);
+
+  // Load simulator active packages only when opened in bare simulator mode (#/exam without params)
+  useEffect(() => {
+    if (routeParams.hasExplicitParams) return;
     exambroApi
       .getPublicActivePackages()
       .then((res) => {
@@ -77,7 +191,7 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTe
       .catch(() => {
         // ignore initial fetch error
       });
-  }, []);
+  }, [routeParams.hasExplicitParams]);
 
   async function handleSelectQrPackage(payload: string) {
     setQrPayloadInput(payload);
@@ -95,26 +209,28 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTe
     }
   }
 
-  async function loadExamSession(tok: string) {
-    const data = await exambroApi.getExamSession(tok);
-    setExamData(data);
-    setAnswers(data.answers || {});
-    setRemainingSeconds(data.remainingSeconds);
-  }
-
   async function handleVerifyEntry(e: React.FormEvent) {
     e.preventDefault();
     setEntryError(null);
     setVerifying(true);
     try {
+      const cleanedToken = tokenUjian.trim().toUpperCase();
+      const usingQrSimulator = !isDirectStudentMode && Boolean(qrPayloadInput.trim());
+
       const res = await exambroApi.verifyEntry({
-        qrPayload: qrPayloadInput.trim() || undefined,
-        packageId: decodedPackage?.id,
-        tokenUjian: tokenUjian.trim(),
+        ...(usingQrSimulator
+          ? {
+              qrPayload: qrPayloadInput.trim(),
+              packageId: decodedPackage?.id,
+            }
+          : {}),
+        tokenUjian: cleanedToken,
         nis: nis.trim(),
         pinSemester: pinSemester.trim(),
-        deviceId: deviceId.trim(),
-        sessionInfo: 'Exambro Web Simulator v2.4',
+        deviceId: deviceId.trim() || 'WEB-STUDENT-DIRECT',
+        sessionInfo: isDirectStudentMode
+          ? 'ExamFlow Web Student Direct'
+          : 'Exambro Web Simulator v2.4',
       });
       setSessionToken(res.sessionToken);
       await loadExamSession(res.sessionToken);
@@ -187,7 +303,13 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTe
     try {
       const res = await exambroApi.saveAnswer(sessionToken, questionId, originalKey);
       setRemainingSeconds(res.remainingSeconds);
-      setLastSavedText(`Tersimpan ${new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`);
+      setLastSavedText(
+        `Tersimpan ${new Date().toLocaleTimeString('id-ID', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        })}`
+      );
     } catch (err) {
       setExamAlert(err instanceof Error ? err.message : 'Gagal menyimpan jawaban.');
       await loadExamSession(sessionToken);
@@ -237,7 +359,130 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTe
   }
 
   // ==========================
-  // VIEW 1: QR SCAN & VERIFY FORM
+  // VIEW 1A: DIRECT STUDENT ENTRY (ARRIVED VIA QR / #/exam?token=...)
+  // ==========================
+  if ((!sessionToken || !examData) && isDirectStudentMode) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col">
+        <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between gap-6">
+          <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+            <ShieldCheck className="w-5 h-5 text-blue-700" aria-hidden="true" />
+            <span className="font-display text-lg font-bold text-slate-900">
+              ExamFlow Pro · Ruang Ujian Siswa
+            </span>
+          </div>
+          <span className="text-xs font-medium text-slate-500 whitespace-nowrap">
+            Akses Langsung Peserta
+          </span>
+        </header>
+
+        <main className="flex-1 flex items-center justify-center p-6">
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 sm:p-7">
+            <div className="mb-5">
+              <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 mb-1.5">
+                <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                Masuk Ruang Soal Ujian
+              </div>
+
+              {resolvingToken ? (
+                <div className="flex items-center gap-2 text-sm text-slate-600 py-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-blue-700" />
+                  Memeriksa paket ujian untuk token {tokenUjian}...
+                </div>
+              ) : decodedPackage ? (
+                <>
+                  <h1 className="font-display text-xl font-bold text-slate-900">
+                    {decodedPackage.title}
+                  </h1>
+                  <p className="text-xs text-slate-500 mt-1 tabular-nums">
+                    {decodedPackage.subjectName} · Kelas {decodedPackage.className} ·{' '}
+                    {decodedPackage.durationMinutes} menit · {decodedPackage.questionCount} soal
+                  </p>
+                </>
+              ) : (
+                <>
+                  <h1 className="font-display text-xl font-bold text-slate-900">
+                    Verifikasi Peserta Ujian
+                  </h1>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Masukkan Token Ujian aktif, NIS, dan PIN Semester Anda untuk mulai mengerjakan soal.
+                  </p>
+                </>
+              )}
+            </div>
+
+            {entryError && (
+              <div
+                role="alert"
+                className="mb-4 p-3.5 bg-red-50 border border-red-200 rounded-lg text-xs font-medium text-red-700 leading-relaxed"
+              >
+                {entryError}
+              </div>
+            )}
+
+            <form onSubmit={handleVerifyEntry} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Token Ujian
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={tokenUjian}
+                  onChange={(e) => setTokenUjian(e.target.value.toUpperCase())}
+                  placeholder="Contoh: MTK8A1"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono font-bold tracking-wider uppercase border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  NIS Siswa
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus={!routeParams.nis}
+                  value={nis}
+                  onChange={(e) => setNis(e.target.value)}
+                  placeholder="Masukkan NIS Anda"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  PIN Semester
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={pinSemester}
+                  onChange={(e) => setPinSemester(e.target.value)}
+                  placeholder="Masukkan PIN Semester (4–6 digit)"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  PIN Semester berlaku universal untuk seluruh mata pelajaran pada semester ini.
+                </p>
+              </div>
+
+              <button
+                type="submit"
+                disabled={verifying || !tokenUjian.trim()}
+                className="w-full mt-2 py-3 px-4 text-sm font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                {verifying ? 'Memvalidasi Data Ujian...' : 'Masuk ke Soal'}
+              </button>
+            </form>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  // ==========================
+  // VIEW 1B: EXAMBRO SIMULATOR & QR SCAN (BARE #/exam ROUTE)
   // ==========================
   if (!sessionToken || !examData) {
     return (
@@ -264,11 +509,11 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTe
               <div>
                 <div className="flex items-center gap-2 text-xs font-semibold text-blue-700 mb-2">
                   <QrCode className="w-4 h-4" />
-                  Langkah 1 · Pindai QR Paket Ujian
+                  Langkah 1 · Pilih Paket atau Pindai QR
                 </div>
                 <h2 className="font-display text-lg font-bold text-slate-900">Simulasi Scan QR Exambro</h2>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                  Pada APK Android, siswa memindai QR Code dari proyektor/guru. Pilih paket aktif di bawah atau tempel payload QR terenkripsi untuk mensimulasikan hasil scan.
+                  Pilih paket aktif di bawah untuk menguji masuk ujian, atau langsung isi Token Ujian pada formulir di samping.
                 </p>
 
                 <div className="mt-5 space-y-2.5">
@@ -330,7 +575,7 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTe
               <div className="mb-5">
                 <div className="text-xs font-semibold text-blue-700 mb-1">Langkah 2 · Verifikasi Peserta & Token</div>
                 <h2 className="font-display text-xl font-bold text-slate-900">
-                  {decodedPackage ? decodedPackage.title : 'Pilih atau Pindai QR Paket Ujian'}
+                  {decodedPackage ? decodedPackage.title : 'Masuk Menggunakan Token Ujian'}
                 </h2>
                 {decodedPackage && (
                   <p className="text-xs text-slate-500 mt-1 tabular-nums">
@@ -398,10 +643,10 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTe
 
                 <button
                   type="submit"
-                  disabled={verifying || !decodedPackage}
+                  disabled={verifying || !tokenUjian.trim()}
                   className="w-full mt-2 py-3 px-4 text-sm font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 transition-colors cursor-pointer"
                 >
-                  {verifying ? 'Memverifikasi Akses Ujian...' : 'Verifikasi & Mulai Ujian'}
+                  {verifying ? 'Memverifikasi Akses Ujian...' : 'Masuk ke Soal'}
                 </button>
               </form>
             </div>
@@ -451,18 +696,24 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTe
               onClick={() => {
                 setSessionToken(null);
                 setExamData(null);
+                if (isDirectStudentMode) {
+                  setNis('');
+                  setPinSemester('');
+                }
               }}
               className="px-4 py-2 text-xs font-semibold text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
             >
-              Uji Siswa Lain
+              {isDirectStudentMode ? 'Ganti Peserta / Keluar' : 'Uji Siswa Lain'}
             </button>
-            <button
-              type="button"
-              onClick={onBackToTeacher}
-              className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer"
-            >
-              Kembali ke Dasbor Guru
-            </button>
+            {!isDirectStudentMode && (
+              <button
+                type="button"
+                onClick={onBackToTeacher}
+                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer"
+              >
+                Kembali ke Dasbor Guru
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -496,13 +747,15 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTe
             >
               Cek Status Buka Kunci
             </button>
-            <button
-              type="button"
-              onClick={onBackToTeacher}
-              className="px-4 py-2 text-xs font-semibold text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
-            >
-              Ke Dasbor Guru
-            </button>
+            {!isDirectStudentMode && (
+              <button
+                type="button"
+                onClick={onBackToTeacher}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Ke Dasbor Guru
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -539,49 +792,59 @@ export const StudentExamPortal: React.FC<StudentExamPortalProps> = ({ onBackToTe
             {formatTimer(remainingSeconds)}
           </div>
 
-          <button
-            type="button"
-            onClick={onBackToTeacher}
-            className="px-3 py-1.5 text-xs font-medium text-slate-600 border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-          >
-            Dasbor Guru
-          </button>
+          {!isDirectStudentMode && (
+            <button
+              type="button"
+              onClick={onBackToTeacher}
+              className="px-3 py-1.5 text-xs font-medium text-slate-600 border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+            >
+              Dasbor Guru
+            </button>
+          )}
         </div>
       </header>
 
-      {/* Exambro Proctoring Simulation Bar */}
+      {/* Proctoring Bar (real guard in direct mode, simulation controls in simulator mode) */}
       <div className="bg-slate-900 text-slate-100 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
         <div className="flex flex-wrap items-center gap-4">
           <span className="font-semibold text-slate-200">
             Pelanggaran Tercatat: <span className="font-mono text-amber-400 tabular-nums">{examData.violationCount}/{examData.maxViolationsAllowed}</span>
           </span>
-          <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoTabGuard}
-              onChange={(e) => setAutoTabGuard(e.target.checked)}
-              className="rounded border-slate-600"
-            />
-            Deteksi Pindah Tab Otomatis
-          </label>
+          {!isDirectStudentMode && (
+            <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoTabGuard}
+                onChange={(e) => setAutoTabGuard(e.target.checked)}
+                className="rounded border-slate-600"
+              />
+              Deteksi Pindah Tab Otomatis
+            </label>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => triggerViolation('FOCUS_LOST', 'Siswa keluar dari fokus aplikasi ujian')}
-            className="px-3 py-1 text-[11px] font-semibold bg-amber-600 hover:bg-amber-700 text-white rounded cursor-pointer"
-          >
-            Simulasikan Pindah Fokus
-          </button>
-          <button
-            type="button"
-            onClick={() => triggerViolation('EXIT_LOCK_TASK', 'Siswa melepas Lock Task APK Exambro')}
-            className="px-3 py-1 text-[11px] font-semibold bg-red-600 hover:bg-red-700 text-white rounded cursor-pointer"
-          >
-            Simulasikan Lepas Lock Task
-          </button>
-        </div>
+        {isDirectStudentMode ? (
+          <span className="text-[11px] text-slate-300">
+            Mode Pengawasan Aktif · Tetap berada di halaman ujian ini
+          </span>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => triggerViolation('FOCUS_LOST', 'Siswa keluar dari fokus aplikasi ujian')}
+              className="px-3 py-1 text-[11px] font-semibold bg-amber-600 hover:bg-amber-700 text-white rounded cursor-pointer"
+            >
+              Simulasikan Pindah Fokus
+            </button>
+            <button
+              type="button"
+              onClick={() => triggerViolation('EXIT_LOCK_TASK', 'Siswa melepas Lock Task APK Exambro')}
+              className="px-3 py-1 text-[11px] font-semibold bg-red-600 hover:bg-red-700 text-white rounded cursor-pointer"
+            >
+              Simulasikan Lepas Lock Task
+            </button>
+          </div>
+        )}
       </div>
 
       {examAlert && (

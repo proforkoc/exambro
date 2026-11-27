@@ -58,9 +58,29 @@ export interface QrPayloadResponse {
   className: string;
   subjectName: string;
   isActive: boolean;
+  currentToken: string;
+  studentExamUrl: string;
   encryptedPayload: string;
   exambroDeepLink: string;
   qrDataUrl: string;
+}
+
+export interface StudentExamRouteParams {
+  token?: string;
+  nis?: string;
+  pin?: string;
+  hasExplicitParams: boolean;
+}
+
+export interface ResolvedExamPackage {
+  id: number;
+  title: string;
+  subjectName: string;
+  className: string;
+  durationMinutes: number;
+  isActive: boolean;
+  maxViolations: number;
+  questionCount: number;
 }
 
 export interface QuestionOption {

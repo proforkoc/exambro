@@ -101,7 +101,8 @@ export const PackagesView: React.FC<PackagesViewProps> = ({
     setQrLoading(true);
     setFeedback(null);
     try {
-      const data = await teacherApi.getPackageQr(token, pkg.id);
+      const portalBaseUrl = `${window.location.origin}${window.location.pathname}`;
+      const data = await teacherApi.getPackageQr(token, pkg.id, portalBaseUrl);
       setQrModalData(data);
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Gagal membuat QR Code.' });
@@ -555,7 +556,7 @@ export const PackagesView: React.FC<PackagesViewProps> = ({
         </div>
       )}
 
-      {/* Encrypted QR Modal */}
+      {/* Direct Student Exam QR Modal */}
       {qrModalData && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6">
@@ -578,30 +579,48 @@ export const PackagesView: React.FC<PackagesViewProps> = ({
                 className="w-56 h-56 rounded-lg bg-white p-2 border border-slate-200"
                 referrerPolicy="no-referrer"
               />
+
+              <div className="mt-4 w-full bg-white border border-slate-200 rounded-lg px-4 py-3 flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-[11px] font-medium text-slate-500">Token Ujian (Ketik Manual)</div>
+                  <div className="font-mono text-2xl font-bold tracking-widest text-slate-900 tabular-nums mt-0.5">
+                    {qrModalData.currentToken}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => copyText(qrModalData.currentToken, -98)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {copiedId === -98 ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedId === -98 ? 'Tersalin' : 'Salin Token'}
+                </button>
+              </div>
+
               <p className="text-xs font-semibold text-slate-800 mt-3 text-center">
-                Pindai melalui APK Exambro Android
+                Pindai QR untuk Membuka Langsung Ruang Soal Siswa
               </p>
               <p className="text-[11px] text-slate-500 text-center mt-1 leading-relaxed">
-                QR ini hanya memuat payload terenkripsi AES-256-GCM menuju paket ujian. Siswa tetap harus memasukkan Token Ujian, NIS, dan PIN Semester secara terpisah.
+                QR mengarahkan siswa langsung ke halaman ujian dengan Token terisi otomatis. Siswa cukup memasukkan NIS dan PIN Semester untuk masuk ke soal.
               </p>
             </div>
 
             <div className="mt-4 space-y-2">
-              <div className="text-[11px] font-semibold text-slate-600">Deep Link Exambro & Payload Terenkripsi</div>
+              <div className="text-[11px] font-semibold text-slate-600">Link Langsung Ruang Soal Siswa</div>
               <div className="flex items-center gap-2">
                 <input
                   type="text"
                   readOnly
-                  value={qrModalData.encryptedPayload}
+                  value={qrModalData.studentExamUrl}
                   className="flex-1 px-3 py-1.5 text-[11px] font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-700 truncate"
                 />
                 <button
                   type="button"
-                  onClick={() => copyText(qrModalData.encryptedPayload, -99)}
+                  onClick={() => copyText(qrModalData.studentExamUrl, -99)}
                   className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {copiedId === -99 ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                  Salin Payload
+                  {copiedId === -99 ? 'Tersalin' : 'Salin Link'}
                 </button>
               </div>
             </div>

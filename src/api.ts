@@ -130,8 +130,11 @@ export const teacherApi = {
     return parseJsonResponse<{ packageId: number; currentToken: string; tokenRotatedAt: string }>(res);
   },
 
-  async getPackageQr(token: string, id: number) {
-    const res = await fetch(resolveApiUrl(`/api/packages/${id}/qr`), {
+  async getPackageQr(token: string, id: number, baseUrl?: string) {
+    const resolvedBase =
+      baseUrl || (typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : '');
+    const query = resolvedBase ? `?baseUrl=${encodeURIComponent(resolvedBase)}` : '';
+    const res = await fetch(resolveApiUrl(`/api/packages/${id}/qr${query}`), {
       headers: buildApiHeaders(token),
     });
     return parseJsonResponse<import('./types').QrPayloadResponse>(res);
@@ -296,16 +299,21 @@ export const exambroApi = {
       body: JSON.stringify({ qrPayload }),
     });
     return parseJsonResponse<{
-      package: {
-        id: number;
-        title: string;
-        subjectName: string;
-        className: string;
-        durationMinutes: number;
-        isActive: boolean;
-        maxViolations: number;
-        questionCount: number;
-      };
+      package: import('./types').ResolvedExamPackage;
+    }>(res);
+  },
+
+  async resolveToken(tokenUjian: string) {
+    const res = await fetch(resolveApiUrl('/api/exambro/resolve-token'), {
+      method: 'POST',
+      headers: buildApiHeaders(null, {
+        'Content-Type': 'application/json',
+        'X-Exambro-Client': EXAMBRO_CLIENT_HEADER,
+      }),
+      body: JSON.stringify({ tokenUjian }),
+    });
+    return parseJsonResponse<{
+      package: import('./types').ResolvedExamPackage;
     }>(res);
   },
 
